@@ -39,6 +39,9 @@ func init() {
 		"BatchNormalization": batchNorm,
 		"Conv":               conv,
 		"AveragePool":        averagePool,
+		"Identity":           func(_ *node, in []*Tensor) ([]*Tensor, error) { return one(in[0]) },
+		"Flatten":            flatten,
+		"Gemm":               gemmOp,
 	}
 }
 
@@ -369,6 +372,82 @@ func gather(n *node, in []*Tensor) ([]*Tensor, error) {
 		}
 	}
 	return one(t)
+}
+
+// flatten makes x a matrix: the dimensions before axis (default 1) become
+// its rows, the rest its columns.
+func flatten(n *node, in []*Tensor) ([]*Tensor, error) {
+	x := in[0]
+	a := int(n.int("axis", 1))
+	if a < 0 {
+		a += len(x.Shape)
+	}
+	if a < 0 || a > len(x.Shape) {
+		return nil, fmt.Errorf("axis %d out of range for rank %d", a, len(x.Shape))
+	}
+	return one(view(x, []int{size(x.Shape[:a]), size(x.Shape[a:])}))
+}
+
+// gemmOp is alpha·A'·B' + beta·C, A' and B' transposed when transA and
+// transB say, C broadcast to the product's shape (floats only).
+func gemmOp(n *node, in []*Tensor) ([]*Tensor, error) {
+	a, b := in[0], in[1]
+	if a.Kind != Float || b.Kind != Float || len(a.Shape) != 2 || len(b.Shape) != 2 {
+		return nil, errors.New("Gemm wants two float matrices")
+	}
+	m, k := a.Shape[0], a.Shape[1]
+	af := a.F
+	if n.int("transA", 0) != 0 {
+		m, k = k, m
+		af = transpose2(a.F, a.Shape[0], a.Shape[1])
+	}
+	kb, nn := b.Shape[0], b.Shape[1]
+	bf := b.F
+	if n.int("transB", 0) != 0 {
+		kb, nn = nn, kb
+		bf = transpose2(b.F, b.Shape[0], b.Shape[1])
+	}
+	if k != kb {
+		return nil, fmt.Errorf("Gemm: inner dimensions %d and %d", k, kb)
+	}
+	out := newFloat([]int{m, nn})
+	gemm(af, bf, out.F, m, k, nn)
+	alpha, beta := float32(1), float32(1)
+	if at, ok := n.attrs["alpha"]; ok {
+		alpha = at.f
+	}
+	if at, ok := n.attrs["beta"]; ok {
+		beta = at.f
+	}
+	if alpha != 1 {
+		for i := range out.F {
+			out.F[i] *= alpha
+		}
+	}
+	if len(in) > 2 && in[2] != nil && beta != 0 {
+		c := in[2]
+		if c.Kind != Float {
+			return nil, errors.New("Gemm: C is not float")
+		}
+		if s, err := broadcastShape(out.Shape, c.Shape); err != nil || !slices.Equal(s, out.Shape) {
+			return nil, fmt.Errorf("Gemm: C %v does not broadcast to %v", c.Shape, out.Shape)
+		}
+		each(out.Shape, [][]int{c.Shape}, func(o int, idx []int) {
+			out.F[o] += beta * c.F[idx[0]]
+		})
+	}
+	return one(out)
+}
+
+// transpose2 is the r×c row-major matrix x transposed.
+func transpose2(x []float32, r, c int) []float32 {
+	out := make([]float32, len(x))
+	for i := range r {
+		for j := range c {
+			out[j*r+i] = x[i*c+j]
+		}
+	}
+	return out
 }
 
 // view returns x with a new shape, sharing its data.

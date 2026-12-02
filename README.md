@@ -9,11 +9,11 @@ score much lower.
   the standard library. It cross-compiles anywhere and runs in a
   `FROM scratch` container.
 - **Uses published models.** It runs speaker-verification networks exported
-  to ONNX (tested with 3D-Speaker's CAM++), with a small interpreter for the
-  operators they use.
-- **Matches the reference.** Its features match kaldi-native-fbank and its
-  embeddings match onnxruntime's at cosine similarity 1.0000000 (see
-  [Parity](#parity)).
+  to ONNX (3D-Speaker CAM++, WeSpeaker ResNet34 and CAM++), with a small
+  interpreter for the operators they use.
+- **Matches the reference.** Its features match kaldi-native-fbank and, on
+  every tested model, its embeddings match onnxruntime's at cosine
+  similarity 1.0000000 (see [Parity](#parity)).
 - **Handles telephone audio.** 8 kHz audio is upsampled to the model's 16 kHz
   first, so phone calls work as input.
 
@@ -50,22 +50,35 @@ Requires Go 1.27 or later.
 
 ## Getting a model
 
-The model is not included: download it and check its licence. CAM++ trained
-on VoxCeleb (English, 16 kHz, 512-dimensional embeddings, about 30 MB) is
-published by the sherpa-onnx project with the metadata this package reads:
+The model is not included: download one and check its licence. These are
+published by the sherpa-onnx project with the metadata this package reads,
+and are tested:
+
+| Model | Embedding | Size | 8.5 s of audio |
+|---|---|---|---|
+| `3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx` (3D-Speaker CAM++) | 512 | 30 MB | 0.4 s |
+| `wespeaker_en_voxceleb_CAM++.onnx` | 512 | 29 MB | 0.4 s |
+| `wespeaker_en_voxceleb_resnet34.onnx` | 256 | 27 MB | 1.2 s |
+| `wespeaker_en_voxceleb_resnet34_LM.onnx` (large-margin fine-tuned) | 256 | 27 MB | 1.3 s |
+
+All are English, trained on VoxCeleb, at 16 kHz. Timings are from one
+Apple M-series machine.
 
 ```sh
 curl -LO https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx
 ```
 
-(The misspelling in the release tag is upstream's.) The 3D-Speaker toolkit
-the model comes from is Apache-2.0; read the model's own card for its terms.
+(The misspelling in the release tag is upstream's; the other files are in
+the same release.) The 3D-Speaker and WeSpeaker toolkits are Apache-2.0;
+read each model's own card for its terms.
 
-`Load` reads the sample rate and normalisation from the model's metadata
-(`sample_rate`, `normalize_samples`, `feature_normalize_type`), expects one
-input of 80-bin features shaped `[batch, frames, 80]`, and refuses a model
-that uses an operator it does not implement. Other sherpa-onnx speaker models
-may work; only CAM++ is tested.
+`Load` reads the sample rate and preprocessing from the model's metadata
+the way sherpa-onnx does: `sample_rate`; `normalize_samples` (`0` scales
+samples to 16-bit range); and `feature_normalize_type` (`global-mean`
+subtracts the mean over frames, absent means none). It expects one input
+of 80-bin features shaped `[batch, frames, 80]`, and refuses a model that
+uses an operator it does not implement, naming it. Other sherpa-onnx
+speaker models may work.
 
 ## Choosing a threshold
 
@@ -96,15 +109,15 @@ only lock on anything that matters.
 ```
 samples ──▶ upsample (8 → 16 kHz, if needed)
         ──▶ fbank: 25 ms frames every 10 ms, 80 log-mel bins
-        ──▶ subtract the mean over frames
-        ──▶ ONNX network (CAM++)  ──▶ embedding ──▶ unit length
+        ──▶ subtract the mean over frames (if the model asks)
+        ──▶ ONNX network  ──▶ embedding ──▶ unit length
 ```
 
 | Package | What it is |
 |---|---|
 | `voiceprint` | `Load`, `Embed`, `Similarity`, `Upsample2`, and `Features` for running the network on rows you prepared yourself. |
 | `voiceprint/fbank` | Kaldi-compatible log mel filterbank: povey window, pre-emphasis 0.97, DC removal, snip-edges framing, no dither, matching `compute-fbank-feats` and kaldi-native-fbank. |
-| `voiceprint/onnx` | A small ONNX reader and interpreter: a protobuf wire decoder, float and integer tensors with broadcasting, and the 26 operators speaker networks use (Conv 1-D and 2-D, BatchNormalization, AveragePool, ReduceMean, and the shape arithmetic exporters emit). Conv runs as im2col and a parallel matrix multiply. |
+| `voiceprint/onnx` | A small ONNX reader and interpreter: a protobuf wire decoder, float and integer tensors with broadcasting, and the 29 operators speaker networks use (Conv 1-D and 2-D, Gemm, BatchNormalization, AveragePool, ReduceMean, and the shape arithmetic exporters emit). Conv runs as im2col and a parallel matrix multiply. |
 
 A `Model` is safe for concurrent use: each `Embed` keeps its own
 intermediate values.
@@ -112,26 +125,24 @@ intermediate values.
 ## Parity
 
 `testdata/ref.py` computes the reference: features with kaldi-native-fbank
-and embeddings with onnxruntime, for a wideband recording and a
+and embeddings with onnxruntime, preparing each model's input from its
+metadata as sherpa-onnx does. It runs a wideband recording and a
 phone-band copy of it (low-passed, decimated to 8 kHz and µ-law encoded).
 Point `VOICEPRINT_REF` at its output and `go test` compares:
 
 ```sh
 python3 -m venv /tmp/vp/venv
 /tmp/vp/venv/bin/pip install numpy onnxruntime kaldi-native-fbank
-cp 3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx /tmp/vp/model.onnx
-(cd /tmp/vp && venv/bin/python /path/to/voiceprint/testdata/ref.py model.onnx speech.wav)
-VOICEPRINT_REF=/tmp/vp go test ./...
+mkdir -p /tmp/vp/ref && cp model.onnx /tmp/vp/ref/model.onnx
+(cd /tmp/vp/ref && /tmp/vp/venv/bin/python /path/to/voiceprint/testdata/ref.py model.onnx speech.wav)
+VOICEPRINT_REF=/tmp/vp/ref go test ./...
 ```
 
-Last run (Apple M-series):
+Last run: features within 0.00038 of kaldi-native-fbank at 16 kHz and
+0.0011 for the phone band. Embeddings at cosine similarity 1.0000000 to
+onnxruntime's, wideband and phone band alike, for all four models in the
+table above.
 
-| | Features (max difference) | Embedding (cosine to onnxruntime) |
-|---|---|---|
-| 16 kHz | 0.00038 | 1.0000000 |
-| 8 kHz phone band | 0.0011 | 1.0000000 |
-
-8.5 seconds of audio embeds in 0.3–0.5 s on one Apple M-series machine.
 Without `VOICEPRINT_REF` the parity tests skip and the operator unit tests
 still run.
 

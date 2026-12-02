@@ -105,3 +105,34 @@ func TestReduceMeanKeepdims(t *testing.T) {
 		t.Fatalf("got %v %v", got.Shape, got.F)
 	}
 }
+
+// Gemm against a direct sum: B transposed, alpha, and a bias row
+// broadcast over the rows; A transposed too.
+func TestGemm(t *testing.T) {
+	a := f([]int{2, 3}, 1, 2, 3, 4, 5, 6)
+	b := f([]int{4, 3}, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 1) // 4×3, used as 3×4
+	c := f([]int{4}, 10, 20, 30, 40)
+	got := run(t, "Gemm", map[string]attr{"transB": {i: 1}, "alpha": {f: 2}, "beta": {f: 0.5}}, a, b, c)
+	want := []float32{2 + 5, 4 + 10, 6 + 15, 12 + 20, 8 + 5, 10 + 10, 12 + 15, 30 + 20}
+	if !slices.Equal(got.Shape, []int{2, 4}) || !slices.Equal(got.F, want) {
+		t.Fatalf("got %v %v", got.Shape, got.F)
+	}
+	at := f([]int{3, 2}, 1, 4, 2, 5, 3, 6) // a, transposed
+	got = run(t, "Gemm", map[string]attr{"transA": {i: 1}, "transB": {i: 1}}, at, b)
+	if !slices.Equal(got.F, []float32{1, 2, 3, 6, 4, 5, 6, 15}) {
+		t.Fatalf("transA: got %v", got.F)
+	}
+	if _, err := ops["Gemm"](&node{attrs: map[string]attr{}}, []*Tensor{a, a}); err == nil {
+		t.Fatal("mismatched inner dimensions accepted")
+	}
+}
+
+func TestFlatten(t *testing.T) {
+	x := newFloat([]int{2, 3, 4, 5})
+	for axis, want := range map[int64][]int{0: {1, 120}, 1: {2, 60}, 2: {6, 20}, 4: {120, 1}, -1: {24, 5}} {
+		got := run(t, "Flatten", map[string]attr{"axis": {i: axis}}, x)
+		if !slices.Equal(got.Shape, want) {
+			t.Errorf("axis %d: %v, want %v", axis, got.Shape, want)
+		}
+	}
+}

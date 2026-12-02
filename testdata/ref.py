@@ -57,20 +57,33 @@ def fbank(x):
     f = knf.OnlineFbank(o)
     f.accept_waveform(16000, x.tolist())
     f.input_finished()
-    m = np.array([f.get_frame(i) for i in range(f.num_frames_ready)], np.float32)
-    return m - m.mean(axis=0, keepdims=True)
+    return np.array([f.get_frame(i) for i in range(f.num_frames_ready)], np.float32)
+
+
+def model_features(meta, x):
+    # As sherpa-onnx prepares them from the model's metadata.
+    if meta.get("normalize_samples", "1") == "0":
+        x = x * 32768
+    m = fbank(x)
+    norm = meta.get("feature_normalize_type", "")
+    if norm == "global-mean":
+        m = m - m.mean(axis=0, keepdims=True)
+    elif norm:
+        raise SystemExit(f"feature_normalize_type {norm!r}")
+    return m
 
 
 def main():
     model, wavs = sys.argv[1], sys.argv[2:]
     s = ort.InferenceSession(model, providers=["CPUExecutionProvider"])
+    meta = s.get_modelmeta().custom_metadata_map
+    name = s.get_inputs()[0].name
     embs = {}
     for p in wavs:
         x, rate = read(p)
         assert rate == 16000
         for kind, sig in (("wide", x), ("phone", up2(phone(x)))):
-            feats = fbank(sig)
-            e = s.run(None, {"x": feats[None]})[0][0]
+            e = s.run(None, {name: model_features(meta, sig)[None]})[0][0]
             embs[(os.path.basename(p), kind)] = e / np.linalg.norm(e)
             if p == wavs[0]:
                 os.makedirs("vectors", exist_ok=True)
@@ -80,7 +93,10 @@ def main():
                     up2(x8).tofile("vectors/phone16k.f32")
                 else:
                     x.tofile("vectors/wide16k.f32")
-                feats.tofile(f"vectors/{kind}.fbank.f32")
+                # The fbank check is the model's own: normalised samples,
+                # the mean over frames subtracted.
+                feats = fbank(sig)
+                (feats - feats.mean(axis=0, keepdims=True)).tofile(f"vectors/{kind}.fbank.f32")
                 e.tofile(f"vectors/{kind}.emb.f32")
     names = sorted({k[0] for k in embs})
     for kind in ("wide", "phone"):

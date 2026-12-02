@@ -1,6 +1,7 @@
 // Package voiceprint turns speech into a speaker embedding with a published
-// speaker-verification network exported to ONNX (tested with 3D-Speaker's
-// CAM++ as sherpa-onnx publishes it), in pure Go: no cgo, no dependencies.
+// speaker-verification network exported to ONNX (tested with 3D-Speaker and
+// WeSpeaker models as sherpa-onnx publishes them), in pure Go: no cgo, no
+// dependencies.
 //
 // Two embeddings of the same voice score high on Similarity whatever was
 // said; where to draw the line depends on the model and the audio, so
