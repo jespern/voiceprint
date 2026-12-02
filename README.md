@@ -154,3 +154,8 @@ still run.
 - The whole model is read into memory (about 30 MB for CAM++, plus its
   weights unpacked as float32).
 - No voice activity detection: trim silence yourself.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE). Models are not included and carry their own
+licences.
