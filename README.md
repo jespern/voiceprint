@@ -56,10 +56,10 @@ and are tested:
 
 | Model | Embedding | Size | 8.5 s of audio |
 |---|---|---|---|
-| `3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx` (3D-Speaker CAM++) | 512 | 30 MB | 0.4 s |
-| `wespeaker_en_voxceleb_CAM++.onnx` | 512 | 29 MB | 0.4 s |
-| `wespeaker_en_voxceleb_resnet34.onnx` | 256 | 27 MB | 1.2 s |
-| `wespeaker_en_voxceleb_resnet34_LM.onnx` (large-margin fine-tuned) | 256 | 27 MB | 1.3 s |
+| `3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx` (3D-Speaker CAM++) | 512 | 30 MB | 0.3 s |
+| `wespeaker_en_voxceleb_CAM++.onnx` | 512 | 29 MB | 0.3 s |
+| `wespeaker_en_voxceleb_resnet34.onnx` | 256 | 27 MB | 0.9 s |
+| `wespeaker_en_voxceleb_resnet34_LM.onnx` (large-margin fine-tuned) | 256 | 27 MB | 0.9 s |
 
 All are English, trained on VoxCeleb, at 16 kHz. Timings are from one
 Apple M-series machine.
@@ -145,6 +145,33 @@ speaker is as likely as wrongly rejecting the same one (equal error rate).
 
 Measure on your own recordings before trusting any of these numbers.
 
+## Memory
+
+The loaded CAM++ model takes about 31 MB. Running it takes memory in
+proportion to the audio: its first layers are 2-D convolutions over the
+whole spectrogram, and one of their activations is about 10 MB per second
+of audio. Peak live memory, measured on CAM++:
+
+| Audio | Peak heap |
+|---|---|
+| 10 s | 108 MB |
+| 30 s | 177 MB |
+| 100 s | 233 MB with `GOMEMLIMIT=200MiB`, 450 MB without |
+
+Two things keep it there. A convolution lays out its input windows a block
+of about 4 MB at a time rather than all at once. Elementwise operators
+(Relu, Sigmoid, Add, Mul, BatchNormalization) write over an input that no
+later node reads, unless a weight, a constant, the caller's input or
+another live value shares its buffer.
+
+For long enrolment audio under a memory limit, embed it in segments and
+average the embeddings (each weighted by its length, then scaled back to
+unit length). On two synthetic voices reading about 100 s, the mean of 5 s
+segments scored 0.999 against one pass over the whole, and later 5 s
+probes scored the same against either, within 0.01. Each segment then
+needs only its own length's memory. Set `GOMEMLIMIT` near the limit as
+well: Go's collector otherwise lets the heap grow to twice what is live.
+
 ## How it works
 
 ```
@@ -158,7 +185,7 @@ samples ──▶ upsample (8 → 16 kHz, if needed)
 |---|---|
 | `voiceprint` | `Load`, `Embed`, `Similarity`, `Upsample2`, and `Features` for running the network on rows you prepared yourself. |
 | `voiceprint/fbank` | Kaldi-compatible log mel filterbank: povey window, pre-emphasis 0.97, DC removal, snip-edges framing, no dither, matching `compute-fbank-feats` and kaldi-native-fbank. |
-| `voiceprint/onnx` | A small ONNX reader and interpreter: a protobuf wire decoder, float and integer tensors with broadcasting, and the 29 operators speaker networks use (Conv 1-D and 2-D, Gemm, BatchNormalization, AveragePool, ReduceMean, and the shape arithmetic exporters emit). Conv runs as im2col and a parallel matrix multiply. |
+| `voiceprint/onnx` | A small ONNX reader and interpreter: a protobuf wire decoder, float and integer tensors with broadcasting, and the 29 operators speaker networks use (Conv 1-D and 2-D, Gemm, BatchNormalization, AveragePool, ReduceMean, and the shape arithmetic exporters emit). Conv runs as im2col, in blocks, and a parallel matrix multiply. |
 
 A `Model` is safe for concurrent use: each `Embed` keeps its own
 intermediate values.
@@ -195,6 +222,7 @@ still run.
   domain. `Load` names the first one it does not know.
 - The whole model is read into memory (about 30 MB for CAM++, plus its
   weights unpacked as float32).
+- Memory grows with the audio (see [Memory](#memory)).
 - No voice activity detection: trim silence yourself.
 
 ## Licence

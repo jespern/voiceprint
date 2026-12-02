@@ -7,7 +7,28 @@ import (
 	"slices"
 )
 
-type opFunc func(n *node, in []*Tensor) ([]*Tensor, error)
+type opFunc func(n *node, in []*Tensor, r *reuse) ([]*Tensor, error)
+
+// reuse offers an op the buffers of its inputs that nothing reads after it,
+// so an elementwise op can write its result over its input instead of
+// beside it: on a long input that halves the memory the largest layers
+// take. A nil reuse offers none.
+type reuse struct{ free []*Tensor }
+
+// float is a float tensor of shape: the buffer of one of from that is free
+// and the same size, else a new one. An op reads each element of from
+// before it writes that element.
+func (r *reuse) float(shape []int, from ...*Tensor) *Tensor {
+	if r != nil {
+		for _, t := range from {
+			if i := slices.Index(r.free, t); i >= 0 && t.Kind == Float && slices.Equal(t.Shape, shape) {
+				r.free = slices.Delete(r.free, i, i+1)
+				return &Tensor{Kind: Float, Shape: slices.Clone(shape), F: t.F}
+			}
+		}
+	}
+	return newFloat(shape)
+}
 
 var ops map[string]opFunc
 
@@ -39,7 +60,7 @@ func init() {
 		"BatchNormalization": batchNorm,
 		"Conv":               conv,
 		"AveragePool":        averagePool,
-		"Identity":           func(_ *node, in []*Tensor) ([]*Tensor, error) { return one(in[0]) },
+		"Identity":           func(_ *node, in []*Tensor, _ *reuse) ([]*Tensor, error) { return one(in[0]) },
 		"Flatten":            flatten,
 		"Gemm":               gemmOp,
 	}
@@ -154,7 +175,7 @@ func each(out []int, ins [][]int, f func(o int, idx []int)) {
 }
 
 func elementwise(ff func(a, b float32) float32, fi func(a, b int64) int64) opFunc {
-	return func(n *node, in []*Tensor) ([]*Tensor, error) {
+	return func(n *node, in []*Tensor, r *reuse) ([]*Tensor, error) {
 		a, b := in[0], in[1]
 		if (a.Kind == Float) != (b.Kind == Float) {
 			return nil, errors.New("mixed float and integer operands")
@@ -164,7 +185,7 @@ func elementwise(ff func(a, b float32) float32, fi func(a, b int64) int64) opFun
 			return nil, err
 		}
 		if a.Kind == Float {
-			t := newFloat(out)
+			t := r.float(out, a, b)
 			if slices.Equal(a.Shape, b.Shape) {
 				for i := range t.F {
 					t.F[i] = ff(a.F[i], b.F[i])
@@ -189,7 +210,7 @@ func elementwise(ff func(a, b float32) float32, fi func(a, b int64) int64) opFun
 	}
 }
 
-func equal(n *node, in []*Tensor) ([]*Tensor, error) {
+func equal(n *node, in []*Tensor, r *reuse) ([]*Tensor, error) {
 	a, b := in[0], in[1]
 	out, err := broadcastShape(a.Shape, b.Shape)
 	if err != nil {
@@ -204,7 +225,7 @@ func equal(n *node, in []*Tensor) ([]*Tensor, error) {
 	return one(t)
 }
 
-func where(n *node, in []*Tensor) ([]*Tensor, error) {
+func where(n *node, in []*Tensor, r *reuse) ([]*Tensor, error) {
 	c, x, y := in[0], in[1], in[2]
 	if (x.Kind == Float) != (y.Kind == Float) {
 		return nil, errors.New("mixed float and integer branches")
@@ -236,12 +257,12 @@ func where(n *node, in []*Tensor) ([]*Tensor, error) {
 }
 
 func unary(f func(float32) float32) opFunc {
-	return func(n *node, in []*Tensor) ([]*Tensor, error) {
+	return func(n *node, in []*Tensor, r *reuse) ([]*Tensor, error) {
 		x := in[0]
 		if x.Kind != Float {
 			return nil, errors.New("want floats")
 		}
-		t := newFloat(x.Shape)
+		t := r.float(x.Shape, x)
 		for i, v := range x.F {
 			t.F[i] = f(v)
 		}
@@ -249,7 +270,7 @@ func unary(f func(float32) float32) opFunc {
 	}
 }
 
-func cast(n *node, in []*Tensor) ([]*Tensor, error) {
+func cast(n *node, in []*Tensor, r *reuse) ([]*Tensor, error) {
 	x := in[0]
 	switch to := n.int("to", 0); to {
 	case dtFloat:
@@ -280,7 +301,7 @@ func cast(n *node, in []*Tensor) ([]*Tensor, error) {
 	}
 }
 
-func constant(n *node, in []*Tensor) ([]*Tensor, error) {
+func constant(n *node, in []*Tensor, r *reuse) ([]*Tensor, error) {
 	if a, ok := n.attrs["value"]; ok && a.t != nil {
 		return one(a.t)
 	}
@@ -299,7 +320,7 @@ func constant(n *node, in []*Tensor) ([]*Tensor, error) {
 	return nil, errors.New("no supported value")
 }
 
-func constantOfShape(n *node, in []*Tensor) ([]*Tensor, error) {
+func constantOfShape(n *node, in []*Tensor, r *reuse) ([]*Tensor, error) {
 	shape, err := in[0].ints()
 	if err != nil {
 		return nil, err
@@ -322,7 +343,7 @@ func constantOfShape(n *node, in []*Tensor) ([]*Tensor, error) {
 	return one(t)
 }
 
-func shapeOp(n *node, in []*Tensor) ([]*Tensor, error) {
+func shapeOp(n *node, in []*Tensor, r *reuse) ([]*Tensor, error) {
 	s := in[0].Shape
 	t := newInt(Int, []int{len(s)})
 	for i, d := range s {
@@ -331,7 +352,7 @@ func shapeOp(n *node, in []*Tensor) ([]*Tensor, error) {
 	return one(t)
 }
 
-func gather(n *node, in []*Tensor) ([]*Tensor, error) {
+func gather(n *node, in []*Tensor, r *reuse) ([]*Tensor, error) {
 	data, indices := in[0], in[1]
 	ax, err := axis(int(n.int("axis", 0)), len(data.Shape))
 	if err != nil {
@@ -376,7 +397,7 @@ func gather(n *node, in []*Tensor) ([]*Tensor, error) {
 
 // flatten makes x a matrix: the dimensions before axis (default 1) become
 // its rows, the rest its columns.
-func flatten(n *node, in []*Tensor) ([]*Tensor, error) {
+func flatten(n *node, in []*Tensor, r *reuse) ([]*Tensor, error) {
 	x := in[0]
 	a := int(n.int("axis", 1))
 	if a < 0 {
@@ -390,7 +411,7 @@ func flatten(n *node, in []*Tensor) ([]*Tensor, error) {
 
 // gemmOp is alpha·A'·B' + beta·C, A' and B' transposed when transA and
 // transB say, C broadcast to the product's shape (floats only).
-func gemmOp(n *node, in []*Tensor) ([]*Tensor, error) {
+func gemmOp(n *node, in []*Tensor, r *reuse) ([]*Tensor, error) {
 	a, b := in[0], in[1]
 	if a.Kind != Float || b.Kind != Float || len(a.Shape) != 2 || len(b.Shape) != 2 {
 		return nil, errors.New("Gemm wants two float matrices")
@@ -455,7 +476,7 @@ func view(x *Tensor, shape []int) *Tensor {
 	return &Tensor{Kind: x.Kind, Shape: shape, F: x.F, I: x.I}
 }
 
-func unsqueeze(n *node, in []*Tensor) ([]*Tensor, error) {
+func unsqueeze(n *node, in []*Tensor, r *reuse) ([]*Tensor, error) {
 	axes, err := in[1].ints()
 	if err != nil {
 		return nil, err
@@ -481,7 +502,7 @@ func unsqueeze(n *node, in []*Tensor) ([]*Tensor, error) {
 	return one(view(in[0], shape))
 }
 
-func squeeze(n *node, in []*Tensor) ([]*Tensor, error) {
+func squeeze(n *node, in []*Tensor, r *reuse) ([]*Tensor, error) {
 	x := in[0]
 	drop := make([]bool, len(x.Shape))
 	if len(in) > 1 && in[1] != nil {
@@ -513,7 +534,7 @@ func squeeze(n *node, in []*Tensor) ([]*Tensor, error) {
 	return one(view(x, shape))
 }
 
-func concat(n *node, in []*Tensor) ([]*Tensor, error) {
+func concat(n *node, in []*Tensor, r *reuse) ([]*Tensor, error) {
 	first := in[0]
 	ax, err := axis(int(n.int("axis", 0)), len(first.Shape))
 	if err != nil {
@@ -555,7 +576,7 @@ func concat(n *node, in []*Tensor) ([]*Tensor, error) {
 	return one(out)
 }
 
-func reshape(n *node, in []*Tensor) ([]*Tensor, error) {
+func reshape(n *node, in []*Tensor, r *reuse) ([]*Tensor, error) {
 	x := in[0]
 	want, err := in[1].ints()
 	if err != nil {
@@ -593,7 +614,7 @@ func reshape(n *node, in []*Tensor) ([]*Tensor, error) {
 	return one(view(x, shape))
 }
 
-func expand(n *node, in []*Tensor) ([]*Tensor, error) {
+func expand(n *node, in []*Tensor, r *reuse) ([]*Tensor, error) {
 	x := in[0]
 	want, err := in[1].ints()
 	if err != nil {
@@ -613,7 +634,7 @@ func expand(n *node, in []*Tensor) ([]*Tensor, error) {
 	return one(t)
 }
 
-func sliceOp(n *node, in []*Tensor) ([]*Tensor, error) {
+func sliceOp(n *node, in []*Tensor, r *reuse) ([]*Tensor, error) {
 	x := in[0]
 	rank := len(x.Shape)
 	starts, err := in[1].ints()
@@ -707,7 +728,7 @@ func sliceOp(n *node, in []*Tensor) ([]*Tensor, error) {
 	return one(t)
 }
 
-func transpose(n *node, in []*Tensor) ([]*Tensor, error) {
+func transpose(n *node, in []*Tensor, r *reuse) ([]*Tensor, error) {
 	x := in[0]
 	rank := len(x.Shape)
 	perm := n.ints("perm")
@@ -752,7 +773,7 @@ func transpose(n *node, in []*Tensor) ([]*Tensor, error) {
 
 // reduce is ReduceMean or ReduceProd, with axes as an attribute (opset 13).
 func reduce(prod bool) opFunc {
-	return func(n *node, in []*Tensor) ([]*Tensor, error) {
+	return func(n *node, in []*Tensor, r *reuse) ([]*Tensor, error) {
 		x := in[0]
 		rank := len(x.Shape)
 		red := make([]bool, rank)
@@ -836,7 +857,7 @@ func reduce(prod bool) opFunc {
 	}
 }
 
-func batchNorm(n *node, in []*Tensor) ([]*Tensor, error) {
+func batchNorm(n *node, in []*Tensor, r *reuse) ([]*Tensor, error) {
 	x, scale, bias, mean, variance := in[0], in[1], in[2], in[3], in[4]
 	if x.Kind != Float || len(x.Shape) < 2 {
 		return nil, errors.New("want float input of rank 2 or more")
@@ -847,7 +868,7 @@ func batchNorm(n *node, in []*Tensor) ([]*Tensor, error) {
 	}
 	c := x.Shape[1]
 	inner := size(x.Shape[2:])
-	t := newFloat(x.Shape)
+	t := r.float(x.Shape, x)
 	for b := 0; b < x.Shape[0]; b++ {
 		for ch := 0; ch < c; ch++ {
 			k := float32(float64(scale.F[ch]) / math.Sqrt(float64(variance.F[ch])+eps))
@@ -918,7 +939,7 @@ func (g geometry) outShape(n, c int, rank int) []int {
 	return []int{n, c, g.ow}
 }
 
-func conv(n *node, in []*Tensor) ([]*Tensor, error) {
+func conv(n *node, in []*Tensor, r *reuse) ([]*Tensor, error) {
 	x, w := in[0], in[1]
 	var b *Tensor
 	if len(in) > 2 {
@@ -945,18 +966,20 @@ func conv(n *node, in []*Tensor) ([]*Tensor, error) {
 	cols := g.oh * g.ow
 	t := newFloat(g.outShape(batch, cout, len(x.Shape)))
 	direct := g.kh == 1 && g.kw == 1 && g.sh == 1 && g.sw == 1 && g.ph0 == 0 && g.pw0 == 0 && g.oh == g.h && g.ow == g.w
+	// The windows are laid out a block of output columns at a time, so the
+	// buffer stays near colBlock floats however long the input is: laid
+	// out whole, the first convolution of a speaker network on a minute
+	// of audio takes over half a gigabyte. Each output still sums its
+	// products in the same order, so the result is the same.
+	block := cols
 	var col []float32
 	if !direct {
-		col = make([]float32, k*cols)
+		block = min(cols, max(colBlock/k, 64))
+		col = make([]float32, k*block)
 	}
 	for bi := 0; bi < batch; bi++ {
 		for gi := 0; gi < groups; gi++ {
 			src := x.F[(bi*cin+gi*cg)*g.h*g.w : (bi*cin+(gi+1)*cg)*g.h*g.w]
-			bmat := src
-			if !direct {
-				im2col(src, cg, g, col)
-				bmat = col
-			}
 			dst := t.F[(bi*cout+gi*mg)*cols : (bi*cout+(gi+1)*mg)*cols]
 			if b != nil {
 				for m := 0; m < mg; m++ {
@@ -967,41 +990,47 @@ func conv(n *node, in []*Tensor) ([]*Tensor, error) {
 					}
 				}
 			}
-			gemm(w.F[gi*mg*k:(gi+1)*mg*k], bmat, dst, mg, k, cols)
+			wg := w.F[gi*mg*k : (gi+1)*mg*k]
+			if direct {
+				gemm(wg, src, dst, mg, k, cols)
+				continue
+			}
+			for lo := 0; lo < cols; lo += block {
+				hi := min(lo+block, cols)
+				im2col(src, cg, g, col[:k*(hi-lo)], lo, hi)
+				gemmStride(wg, col, dst[lo:], mg, k, hi-lo, cols)
+			}
 		}
 	}
 	return one(t)
 }
 
-// im2col lays out every window of src (c channels of h×w) as a column:
-// row (ch, i, j) of the kernel, column (y, x) of the output.
-func im2col(src []float32, c int, g geometry, col []float32) {
-	cols := g.oh * g.ow
+// colBlock is about how many floats a convolution's window buffer holds:
+// 4 MiB.
+const colBlock = 1 << 20
+
+// im2col lays out the windows of src (c channels of h×w) for output
+// columns lo to hi, each as a column: row (ch, i, j) of the kernel, column
+// (y, x) of the output, less lo.
+func im2col(src []float32, c int, g geometry, col []float32, lo, hi int) {
+	n := hi - lo
 	r := 0
 	for ch := 0; ch < c; ch++ {
 		plane := src[ch*g.h*g.w : (ch+1)*g.h*g.w]
 		for i := 0; i < g.kh; i++ {
 			for j := 0; j < g.kw; j++ {
-				row := col[r*cols : (r+1)*cols]
-				o := 0
-				for y := 0; y < g.oh; y++ {
+				row := col[r*n : (r+1)*n]
+				y, xo := lo/g.ow, lo%g.ow
+				for o := range row {
 					sy := y*g.sh - g.ph0 + i*g.dh
-					if sy < 0 || sy >= g.h {
-						for xo := 0; xo < g.ow; xo++ {
-							row[o] = 0
-							o++
-						}
-						continue
+					sx := xo*g.sw - g.pw0 + j*g.dw
+					if sy < 0 || sy >= g.h || sx < 0 || sx >= g.w {
+						row[o] = 0
+					} else {
+						row[o] = plane[sy*g.w+sx]
 					}
-					line := plane[sy*g.w : (sy+1)*g.w]
-					for xo := 0; xo < g.ow; xo++ {
-						sx := xo*g.sw - g.pw0 + j*g.dw
-						if sx < 0 || sx >= g.w {
-							row[o] = 0
-						} else {
-							row[o] = line[sx]
-						}
-						o++
+					if xo++; xo == g.ow {
+						xo, y = 0, y+1
 					}
 				}
 				r++
@@ -1010,7 +1039,7 @@ func im2col(src []float32, c int, g geometry, col []float32) {
 	}
 }
 
-func averagePool(n *node, in []*Tensor) ([]*Tensor, error) {
+func averagePool(n *node, in []*Tensor, _ *reuse) ([]*Tensor, error) {
 	x := in[0]
 	if ap, ok := n.attrs["auto_pad"]; ok && ap.s != "" && ap.s != "NOTSET" {
 		return nil, fmt.Errorf("auto_pad %s is not supported", ap.s)

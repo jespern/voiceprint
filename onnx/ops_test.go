@@ -15,7 +15,7 @@ func run(t *testing.T, op string, attrs map[string]attr, in ...*Tensor) *Tensor 
 	if attrs == nil {
 		attrs = map[string]attr{}
 	}
-	out, err := ops[op](&node{op: op, attrs: attrs}, in)
+	out, err := ops[op](&node{op: op, attrs: attrs}, in, nil)
 	if err != nil {
 		t.Fatalf("%s: %v", op, err)
 	}
@@ -122,7 +122,7 @@ func TestGemm(t *testing.T) {
 	if !slices.Equal(got.F, []float32{1, 2, 3, 6, 4, 5, 6, 15}) {
 		t.Fatalf("transA: got %v", got.F)
 	}
-	if _, err := ops["Gemm"](&node{attrs: map[string]attr{}}, []*Tensor{a, a}); err == nil {
+	if _, err := ops["Gemm"](&node{attrs: map[string]attr{}}, []*Tensor{a, a}, nil); err == nil {
 		t.Fatal("mismatched inner dimensions accepted")
 	}
 }

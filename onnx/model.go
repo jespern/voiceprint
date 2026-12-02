@@ -1,8 +1,11 @@
 package onnx
 
 import (
+	"bytes"
 	"fmt"
 	"io"
+	"io/fs"
+	"slices"
 )
 
 // Model is a loaded ONNX graph, ready to run. It is safe for concurrent use:
@@ -15,12 +18,24 @@ type Model struct {
 	nodes    []*node
 	weights  map[string]*Tensor
 	lastUse  map[string]int // value name -> index of the last node reading it
+	// fixed is the buffers that outlive a run (weights, constants): never
+	// written over.
+	fixed map[*float32]bool
+}
+
+// base is where a buffer starts: the tensors that share one (views) share
+// it whole.
+func base(f []float32) *float32 {
+	if cap(f) == 0 {
+		return nil
+	}
+	return &f[:1][0]
 }
 
 // Load reads an ONNX model (opset 13 or later in the default domain) and
 // checks that every operator in it is supported.
 func Load(r io.Reader) (*Model, error) {
-	b, err := io.ReadAll(r)
+	b, err := readAll(r)
 	if err != nil {
 		return nil, err
 	}
@@ -124,6 +139,19 @@ func Load(r io.Reader) (*Model, error) {
 	for _, out := range m.Outputs {
 		m.lastUse[out] = len(m.nodes)
 	}
+	m.fixed = map[*float32]bool{}
+	for _, w := range m.weights {
+		m.fixed[base(w.F)] = true
+	}
+	for _, n := range m.nodes {
+		for _, a := range n.attrs {
+			if a.t != nil {
+				m.fixed[base(a.t.F)] = true
+			}
+			m.fixed[base(a.fs)] = true
+		}
+	}
+	delete(m.fixed, nil)
 	return m, nil
 }
 
@@ -137,6 +165,10 @@ func (m *Model) Run(inputs map[string]*Tensor) (map[string]*Tensor, error) {
 			return nil, fmt.Errorf("onnx: input %q missing", name)
 		}
 		vals[name] = t
+	}
+	given := map[*float32]bool{}
+	for _, t := range vals {
+		given[base(t.F)] = true // the caller's
 	}
 	get := func(name string) *Tensor {
 		if name == "" {
@@ -155,7 +187,7 @@ func (m *Model) Run(inputs map[string]*Tensor) (map[string]*Tensor, error) {
 				return nil, fmt.Errorf("onnx: %s (node %q): input %q has no value", n.op, n.name, name)
 			}
 		}
-		out, err := ops[n.op](n, in)
+		out, err := ops[n.op](n, in, m.free(i, n, vals, given))
 		if err != nil {
 			return nil, fmt.Errorf("onnx: %s (node %q): %w", n.op, n.name, err)
 		}
@@ -181,4 +213,58 @@ func (m *Model) Run(inputs map[string]*Tensor) (map[string]*Tensor, error) {
 		res[name] = t
 	}
 	return res, nil
+}
+
+// free is the inputs of node i whose buffers it may write over: read by no
+// later node, not the caller's, a weight or a constant, and shared with no
+// other value still held.
+func (m *Model) free(i int, n *node, vals map[string]*Tensor, given map[*float32]bool) *reuse {
+	var r *reuse
+	for j, name := range n.inputs {
+		t, ok := vals[name]
+		if !ok || m.lastUse[name] != i || slices.Contains(n.inputs[:j], name) || t.Kind != Float {
+			continue
+		}
+		p := base(t.F)
+		if p == nil || m.fixed[p] || given[p] {
+			continue
+		}
+		shared := false
+		for other, u := range vals {
+			if other != name && u.Kind == Float && base(u.F) == p {
+				shared = true
+				break
+			}
+		}
+		if shared {
+			continue
+		}
+		if r == nil {
+			r = &reuse{}
+		}
+		r.free = append(r.free, t)
+	}
+	return r
+}
+
+// readAll reads r into one buffer of its size when r says it (a file, a
+// bytes.Reader), so a 30 MB model is not read through a buffer that grows
+// to twice that.
+func readAll(r io.Reader) ([]byte, error) {
+	n := -1
+	switch v := r.(type) {
+	case interface{ Len() int }:
+		n = v.Len()
+	case interface{ Stat() (fs.FileInfo, error) }:
+		if fi, err := v.Stat(); err == nil && fi.Mode().IsRegular() && fi.Size() < 1<<31 {
+			n = int(fi.Size())
+		}
+	}
+	if n < 0 {
+		return io.ReadAll(r)
+	}
+	var buf bytes.Buffer
+	buf.Grow(n + 1) // +1: ReadFrom sees EOF without growing
+	_, err := buf.ReadFrom(r)
+	return buf.Bytes(), err
 }
