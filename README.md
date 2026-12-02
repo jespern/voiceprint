@@ -75,15 +75,17 @@ read each model's own card for its terms.
 `Load` reads the sample rate and preprocessing from the model's metadata
 the way sherpa-onnx does: `sample_rate`; `normalize_samples` (`0` scales
 samples to 16-bit range); and `feature_normalize_type` (`global-mean`
-subtracts the mean over frames). One deliberate difference: a WeSpeaker
-model (`framework` `wespeaker`) with no `feature_normalize_type` also has
-the mean subtracted. WeSpeaker's own runtime does this, but sherpa-onnx's
-WeSpeaker exports do not say so. Without it, on telephone calls,
-different speakers scored a median 0.6–0.75 against each other; with it
-about 0.2, as with CAM++. It expects one input
-of 80-bin features shaped `[batch, frames, 80]`, and refuses a model that
-uses an operator it does not implement, naming it. Other sherpa-onnx
-speaker models may work.
+subtracts the mean over frames). It expects one input of 80-bin features
+shaped `[batch, frames, 80]`, and refuses a model that uses an operator it
+does not implement, naming it. Other sherpa-onnx speaker models may work.
+
+One deliberate difference from sherpa-onnx: a WeSpeaker model (`framework`
+`wespeaker`) with no `feature_normalize_type` also has the mean over frames
+subtracted. WeSpeaker's own runtime does this (`SpeakerEngine::ApplyMean`),
+but sherpa-onnx's WeSpeaker exports do not say so, and sherpa-onnx feeds them
+raw features. On the telephone calls below, that made different speakers
+score a median 0.6–0.75 against each other, nearly as high as the same
+speaker; with the mean subtracted, about 0.2.
 
 ## Choosing a threshold
 
@@ -108,6 +110,40 @@ ones you will see:
 Speaker verification is evidence, not proof: a good recording or a voice
 clone of the enrolled speaker can pass. Do not use a similarity score as the
 only lock on anything that matters.
+
+## On real telephone calls
+
+A small measurement, to show what to expect rather than to rank the models.
+The far end of eight real outbound phone calls (8 kHz µ-law, each a
+different person or business), with silence removed by a simple energy
+gate. From each call, a 5 s clip was compared against the next 6–30 s of
+the same call ("same speaker") and against that stretch of every other call
+("different speaker"). The error rate is where wrongly accepting a different
+speaker is as likely as wrongly rejecting the same one (equal error rate).
+
+| Model | Same speaker, median | Different speaker, median | Error rate |
+|---|---|---|---|
+| 3D-Speaker CAM++ | 0.76 | 0.16 | 14% |
+| WeSpeaker ResNet34-LM | 0.72 | 0.19 | 12.5% |
+| WeSpeaker ResNet34 | 0.74 | 0.22 | 14% |
+| WeSpeaker CAM++ | 0.78 | 0.16 | 25% |
+
+- **With eight calls the models do not separate.** One call moves the error
+  rate by about 12 points. Two calls scored low as "same speaker" on every
+  model, most likely an automated menu or a transfer partway through, and
+  those two set the error rate for all of them.
+- **On phone audio, same-speaker scores spread widely, from about 0.3 to
+  0.95,** while different speakers stayed mostly under 0.3, with a few
+  near 0.5–0.6. A threshold around 0.3–0.4 sits between them; a
+  verification system should want a long enrolment over the same kind of
+  line and treat the middle band as "not sure".
+- **A 3 s clip did about as well as 5 s; 10 s raised the typical
+  same-speaker score** (median about 0.87) but left the outliers where they
+  were.
+- **Without the WeSpeaker mean subtraction above,** the WeSpeaker models'
+  error rates were 25–45%.
+
+Measure on your own recordings before trusting any of these numbers.
 
 ## How it works
 
