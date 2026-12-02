@@ -75,7 +75,12 @@ read each model's own card for its terms.
 `Load` reads the sample rate and preprocessing from the model's metadata
 the way sherpa-onnx does: `sample_rate`; `normalize_samples` (`0` scales
 samples to 16-bit range); and `feature_normalize_type` (`global-mean`
-subtracts the mean over frames, absent means none). It expects one input
+subtracts the mean over frames). One deliberate difference: a WeSpeaker
+model (`framework` `wespeaker`) with no `feature_normalize_type` also has
+the mean subtracted. WeSpeaker's own runtime does this, but sherpa-onnx's
+WeSpeaker exports do not say so. Without it, on telephone calls,
+different speakers scored a median 0.6–0.75 against each other; with it
+about 0.2, as with CAM++. It expects one input
 of 80-bin features shaped `[batch, frames, 80]`, and refuses a model that
 uses an operator it does not implement, naming it. Other sherpa-onnx
 speaker models may work.
@@ -141,7 +146,8 @@ VOICEPRINT_REF=/tmp/vp/ref go test ./...
 Last run: features within 0.00038 of kaldi-native-fbank at 16 kHz and
 0.0011 for the phone band. Embeddings at cosine similarity 1.0000000 to
 onnxruntime's, wideband and phone band alike, for all four models in the
-table above.
+table above. (The reference applies the same WeSpeaker mean subtraction as
+`Load`, above.)
 
 Without `VOICEPRINT_REF` the parity tests skip and the operator unit tests
 still run.

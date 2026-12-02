@@ -61,11 +61,14 @@ def fbank(x):
 
 
 def model_features(meta, x):
-    # As sherpa-onnx prepares them from the model's metadata.
+    # As sherpa-onnx prepares them from the model's metadata, except that
+    # WeSpeaker models get the mean subtraction WeSpeaker's runtime applies.
     if meta.get("normalize_samples", "1") == "0":
         x = x * 32768
     m = fbank(x)
     norm = meta.get("feature_normalize_type", "")
+    if not norm and meta.get("framework") == "wespeaker":
+        norm = "global-mean"  # as WeSpeaker's runtime does; its exports omit it
     if norm == "global-mean":
         m = m - m.mean(axis=0, keepdims=True)
     elif norm:

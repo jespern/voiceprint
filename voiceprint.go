@@ -52,17 +52,28 @@ func Load(r io.Reader) (*Model, error) {
 	if md["normalize_samples"] == "0" {
 		m.normalized = false
 	}
-	switch md["feature_normalize_type"] {
-	case "global-mean":
-		m.subtract = true
-	case "":
-	default:
-		return nil, fmt.Errorf("voiceprint: feature_normalize_type %q is not supported", md["feature_normalize_type"])
+	if m.subtract, err = subtractsMean(md); err != nil {
+		return nil, err
 	}
 	o := fbank.Default()
 	o.SampleRate = m.rate
 	m.bank = fbank.New(o)
 	return m, nil
+}
+
+// subtractsMean says whether a model's features have the mean over frames
+// subtracted, from its metadata. WeSpeaker's runtime subtracts it
+// (SpeakerEngine::ApplyMean), but sherpa-onnx's WeSpeaker exports do not
+// say so; without it their embeddings barely tell voices apart.
+func subtractsMean(md map[string]string) (bool, error) {
+	switch norm := md["feature_normalize_type"]; norm {
+	case "global-mean":
+		return true, nil
+	case "":
+		return md["framework"] == "wespeaker", nil
+	default:
+		return false, fmt.Errorf("voiceprint: feature_normalize_type %q is not supported", norm)
+	}
 }
 
 // SampleRate is the rate the network was trained at.
